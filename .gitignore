@@ -1,0 +1,27 @@
+.build/
+w64devkit/
+devkit.exe
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+*.log
+*.exe
+preview/
+
+# Local app data and private artifacts
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.epub
+*.mobi
+*.azw3
+*.pdf
+*.dll
+*.zip

@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>InkLeaf Kindle import regression</title>
+<pre id="result">Running…</pre>
+<script type="module">
+// With the app dev server running, open /tests/kindle-import.html.
+// All fixtures are generated in memory. Uses the app's actual File import/conversion.
+import { prepare } from "../formats.ts";
+import { unzipSync, strFromU8 } from "fflate";
+
+const enc = new TextEncoder();
+function header(version, body, boundary, encrypted = 0) {
+  const headerSize = 264, exthSize = boundary === undefined ? 12 : 24;
+  const b = new Uint8Array(16 + headerSize + exthSize), v = new DataView(b.buffer);
+  v.setUint16(0, 1); // uncompressed PalmDOC
+  v.setUint32(4, body.length);
+  v.setUint16(8, 1);
+  v.setUint16(10, 4096);
+  v.setUint16(12, encrypted);
+  b.set(enc.encode("MOBI"), 16);
+  v.setUint32(20, headerSize);
+  v.setUint32(24, 2);
+  v.setUint32(28, 65001);
+  v.setUint32(36, version);
+  v.setUint32(108, 2);
+  v.setUint32(128, 0x40);
+  v.setUint32(244, 0xffffffff);
+  const x = 16 + headerSize;
+  b.set(enc.encode("EXTH"), x);
+  v.setUint32(x + 4, exthSize);
+  if (boundary !== undefined) {
+    v.setUint32(x + 8, 1);
+    v.setUint32(x + 12, 121);
+    v.setUint32(x + 16, 12);
+    v.setUint32(x + 20, boundary);
+  }
+  return b;
+}
+function fixture({dual = true, protectedHead = -1, boundary = 3} = {}) {
+  const body = enc.encode("<html><body><h1>First</h1><p>First marker</p><mbp:pagebreak/><h2>Last</h2><p>Final marker</p></body></html>");
+  const other = enc.encode("<html><body><p>KF8 fragment, not a complete legacy book</p></body></html>");
+  const records = [header(6, body, dual ? boundary : undefined, +(protectedHead === 0)), body];
+  if (dual) records.push(enc.encode("BOUNDARY"), header(8, other, undefined, +(protectedHead === 1)), other);
+  const directory = 78 + 8 * records.length + 2;
+  const b = new Uint8Array(directory + records.reduce((a, r) => a + r.length, 0));
+  const v = new DataView(b.buffer);
+  b.set(enc.encode("BOOKMOBI"), 60);
+  v.setUint16(76, records.length);
+  let start = directory;
+  records.forEach((r, i) => {
+    v.setUint32(78 + 8 * i, start);
+    b.set(r, start);
+    start += r.length;
+  });
+  return new File([b], "synthetic.mobi");
+}
+const run = async (opts) => new Uint8Array(await prepare(fixture(opts), () => {}));
+async function full(opts) {
+  const zip = unzipSync(await run(opts));
+  const pages = Object.keys(zip).filter(k => /^c\d+\.xhtml$/.test(k)).map(k => strFromU8(zip[k]));
+  if (pages.length !== 2 || !pages[0].includes("First marker") || !pages[1].includes("Final marker") ||
+      pages.some(p => p.includes("KF8 fragment"))) throw Error("missing, reordered or duplicated rendition");
+}
+async function rejects(opts, expected) {
+  try { await run(opts); } catch (e) { if (expected.test(String(e))) return; throw e; }
+  throw Error("unexpectedly accepted the file");
+}
+const cases = [
+  ["ordinary MOBI", () => full({dual: false})],
+  ["dual MOBI with unusable KF8 indexes", () => full({})],
+  ["protected primary header", () => rejects({protectedHead: 0}, /DRM/)],
+  ["protected secondary header", () => rejects({protectedHead: 1}, /DRM/)],
+  ["out-of-range boundary", () => rejects({boundary: 99}, /Kindle|KF8/)],
+];
+const results = [];
+for (const [name, test] of cases) {
+  try { await test(); results.push("PASS " + name); }
+  catch (e) { results.push("FAIL " + name + ": " + e); }
+}
+document.querySelector("#result").textContent = results.join("\n");
+document.body.dataset.status = results.every(s => s.startsWith("PASS")) ? "passed" : "failed";
+</script>
