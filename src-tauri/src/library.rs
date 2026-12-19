@@ -153,12 +153,24 @@ fn scan(c: &Connection, term: &str, book: i64) -> Result<Vec<Hit>> {
         .build()
         .map_err(err)?;
     let mut q = c
-        .prepare("SELECT n,body FROM parts WHERE book=? ORDER BY n")
+        .prepare("SELECT n,body FROM parts WHERE book=? AND body IS NOT NULL ORDER BY n")
         .map_err(err)?;
     let mut rows = q.query([book]).map_err(err)?;
     let mut hits = vec![];
     while let Some(row) = rows.next().map_err(err)? {
         let body = row.get_ref(1).map_err(err)?.as_str().map_err(err)?;
+        let stripped;
+        let body = if body.contains('\u{e030}') {
+            static NOTE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            stripped = NOTE
+                .get_or_init(|| {
+                    regex::Regex::new(r"\x{e030}[^\x{e031}\n]*\x{e031}|\x{e032}").unwrap()
+                })
+                .replace_all(body, "");
+            stripped.as_ref()
+        } else {
+            body
+        };
         let plain;
         let body = if body.contains(|c: char| ('\u{e001}'..='\u{e02f}').contains(&c)) {
             plain = body
@@ -212,9 +224,11 @@ fn library_features() {
     c.execute_batch("INSERT INTO books(id,title) VALUES(1,'测试'); INSERT INTO folders VALUES(1,'小说'); INSERT INTO membership VALUES(1,1); INSERT INTO marks VALUES(1,1,0,1,4,'文字','笔记'); DELETE FROM folders;").unwrap();
     c.execute(
         "INSERT INTO parts VALUES(1,0,'开篇',?)",
-        ["雪山[甲]雪山\n\u{e000}img:2\nA.b a.b"],
+        ["雪山[甲]雪山\n天\u{e010}地\u{e011}玄\u{e030}注解\u{e031}[1]\u{e032}\n\u{e000}img:2\nA.b a.b"],
     )
     .unwrap();
+    assert_eq!(scan(&c, "天地玄", 1).unwrap()[0].count, 1);
+    assert!(scan(&c, "注解", 1).unwrap().is_empty());
     assert_eq!(scan(&c, "雪山", 1).unwrap()[0].count, 2);
     assert_eq!(scan(&c, "A.b", 1).unwrap()[0].count, 2);
     assert!(scan(&c, "img", 1).unwrap().is_empty());

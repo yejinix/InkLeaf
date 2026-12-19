@@ -1,4 +1,6 @@
 use super::{err, Result};
+#[path = "layout.rs"]
+mod layout;
 use roxmltree::Document;
 use std::{collections::HashMap, io::Read};
 // Skip the external document type only. Never load a DTD or enable entity declarations.
@@ -63,6 +65,7 @@ fn resolve(base: &str, href: &str) -> Option<String> {
 pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(String, String)>> {
     let mut media = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(err)?;
     let mut backgrounds = HashMap::new();
+    let mut sheets = HashMap::new();
     let css = regex::Regex::new(
         r#"(?is)body\.([\w-]+)\s*\{[^{}]*?background(?:-image)?\s*:[^{}]*?url\(\s*['"]?([^)'"]+)"#,
     )
@@ -81,6 +84,7 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
         if let Ok(file) = media.by_name(&name) {
             let _ = file.take(css_budget).read_to_string(&mut sheet);
             css_budget -= sheet.len() as u64;
+            sheets.insert(name.clone(), layout::rules(&sheet));
             for c in css.captures_iter(&sheet) {
                 if let Some(path) = resolve(&name, c[2].trim()) {
                     backgrounds.insert(c[1].to_string(), path);
@@ -90,7 +94,7 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
     }
     let mut ids = HashMap::<String, usize>::new();
     let mut remaining = 192 * 1024 * 1024usize;
-    let mut marker = |path: String| -> Option<String> {
+    let mut marker = |path: String, inline: Option<Vec<u8>>| -> Option<String> {
         let leaf = path.rsplit('/').next()?.to_ascii_lowercase();
         if leaf.starts_with("logo") || leaf == "chapter-head.png" {
             return None;
@@ -98,14 +102,23 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
         let id = if let Some(id) = ids.get(&path) {
             *id
         } else {
-            let f = media.by_name(&path).ok()?;
             let max = remaining.min(16 * 1024 * 1024);
-            if f.size() > max as u64 {
-                return None;
-            }
-            let mut data = Vec::new();
-            f.take(max as u64 + 1).read_to_end(&mut data).ok()?;
-            if data.len() > max || !image(&data) {
+            let data = if let Some(bytes) = inline {
+                bytes
+            } else {
+                let f = media.by_name(&path).ok()?;
+                if f.size() > max as u64 {
+                    return None;
+                }
+                let mut data = Vec::new();
+                f.take(max as u64 + 1).read_to_end(&mut data).ok()?;
+                if image(&data) {
+                    data
+                } else {
+                    layout::vector(std::str::from_utf8(&data).ok()?)?
+                }
+            };
+            if data.len() > max {
                 return None;
             }
             remaining -= data.len();
@@ -146,6 +159,23 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
             files.insert(id, href);
         }
     }
+    let mut nav = HashMap::new();
+    for item in manifest.descendants().filter(|n| n.has_tag_name("item")) {
+        if item
+            .attribute("properties")
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|s| s == "nav")
+            || item.attribute("media-type") == Some("application/x-dtbncx+xml")
+        {
+            if let Some(file) = item.attribute("href").and_then(|s| resolve(root, s)) {
+                if let Ok(xml) = load(&file) {
+                    nav.extend(layout::navigation(&file, &xml));
+                }
+            }
+        }
+    }
+    let mut note_files = HashMap::new();
     let mut chapters = vec![];
     for item in manifest.descendants().filter(|n| n.has_tag_name("itemref")) {
         let Some(href) = item.attribute("idref").and_then(|id| files.get(id)) else {
@@ -168,13 +198,55 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
         let filename = parts.join("/");
         let xml = load(&filename)?;
         let doc = Document::parse(&xml).map_err(|e| format!("{filename} · {e}"))?;
-        let Some(body) = doc.descendants().find(|n| n.has_tag_name("body")) else {
+        if doc.root_element().has_tag_name("svg") {
+            if let Some(img) = marker(filename.clone(), None) {
+                chapters.push((
+                    format!("插图 {}", chapters.len() + 1),
+                    img.trim().to_owned(),
+                ));
+                continue;
+            }
+        }
+        let Some(body) = doc
+            .descendants()
+            .find(|n| n.has_tag_name("body") || n.has_tag_name("svg"))
+        else {
             continue;
         };
+        let local = layout::rules(
+            &doc.descendants()
+                .filter(|n| n.has_tag_name("style"))
+                .filter_map(|n| n.text())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut linked = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("link"))
+            .filter_map(|n| resolve(&filename, n.attribute("href")?))
+            .filter_map(|p| sheets.get(&p))
+            .take(24)
+            .collect::<Vec<_>>();
+        linked.push(&local);
+        let notes = layout::notes(&doc);
         let mut text = String::new();
         // Private-use markers describe runs of text. Never execute markup supplied by a book.
         let mut stack = vec![(body, true)];
         while let Some((node, enter)) = stack.pop() {
+            if enter
+                && node.has_tag_name("svg")
+                && !node.descendants().any(|n| n.has_tag_name("image"))
+            {
+                let fragment = &xml[node.range()];
+                if let Some(data) = layout::vector(fragment) {
+                    if let Some(img) =
+                        marker(format!("{}#{}", filename, node.range().start), Some(data))
+                    {
+                        text.push_str(&img);
+                        continue;
+                    }
+                }
+            }
             if enter && node.is_element() {
                 stack.push((node, false));
                 stack.extend(node.children().rev().map(|n| (n, true)));
@@ -194,7 +266,7 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
                     if !raw.trim().is_empty() {
                         text.push_str(
                             &raw.replace(['\r', '\n'], " ")
-                                .replace(|c: char| ('\u{e000}'..='\u{e02f}').contains(&c), ""),
+                                .replace(|c: char| ('\u{e000}'..='\u{e03f}').contains(&c), ""),
                         );
                     } else if !raw.contains('\n') {
                         text.push(' ')
@@ -211,16 +283,66 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
                     });
                     if let Some(mark) = src
                         .and_then(|v| resolve(&filename, v))
-                        .and_then(&mut marker)
+                        .and_then(|path| marker(path, None))
                     {
                         text.push_str(&mark)
                     }
                 }
                 continue;
             }
+            if name == "a" {
+                if let Some((file, id)) = node.attribute("href").and_then(|h| h.split_once('#')) {
+                    let target = if file.is_empty() {
+                        Some(filename.clone())
+                    } else {
+                        resolve(&filename, file)
+                    };
+                    if let Some(path) = target {
+                        if path != filename
+                            && !note_files.contains_key(&path)
+                            && node.attributes().any(|a| {
+                                matches!(a.name(), "type" | "class" | "role")
+                                    && a.value().contains("note")
+                            })
+                        {
+                            if let Ok(source) = load(&path) {
+                                if let Ok(other) = Document::parse(&source) {
+                                    note_files.insert(path.clone(), layout::notes(&other));
+                                }
+                            }
+                        }
+                        let lookup = if path == filename {
+                            Some(&notes)
+                        } else {
+                            note_files.get(&path)
+                        };
+                        if let Some(note) = lookup.and_then(|m| m.get(id)) {
+                            if enter {
+                                text.push('\u{e030}');
+                                text.push_str(note);
+                                text.push('\u{e031}')
+                            } else {
+                                text.push('\u{e032}')
+                            }
+                        }
+                    }
+                }
+            }
             if matches!(name, "td" | "th") {
                 if enter && node.prev_sibling_element().is_some() {
                     text.push('\u{e009}')
+                }
+                if enter {
+                    for (key, code) in [("colspan", '\u{e00a}'), ("rowspan", '\u{e00b}')] {
+                        let span = node
+                            .attribute(key)
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .min(32);
+                        for _ in 1..span {
+                            text.push(code)
+                        }
+                    }
                 }
                 continue;
             }
@@ -230,6 +352,7 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
             let heading = node
                 .ancestors()
                 .any(|p| matches!(p.tag_name().name(), "h1" | "h2" | "h3"));
+            let style = layout::style(node, &linked);
             if !heading {
                 let code = match name {
                     "strong" | "b" => Some(0),
@@ -239,6 +362,15 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
                     "u" => Some(8),
                     "s" | "del" | "strike" => Some(10),
                     "code" => Some(12),
+                    "span"
+                        if style.contains("font-weight:bold")
+                            || style.contains("font-weight:700") =>
+                    {
+                        Some(0)
+                    }
+                    "span" if style.contains("font-style:italic") => Some(2),
+                    "span" if style.contains("text-decoration:underline") => Some(8),
+                    "span" if style.contains("font-family:monospace") => Some(12),
                     _ => None,
                 };
                 if let Some(code) = code {
@@ -268,11 +400,6 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
                 text.push('\n');
                 if enter && !heading {
                     let parent = |tag: &str| node.ancestors().any(|p| p.has_tag_name(tag));
-                    let style = node
-                        .attribute("style")
-                        .unwrap_or("")
-                        .replace(' ', "")
-                        .to_ascii_lowercase();
                     let mark = if name == "tr" {
                         if node.children().any(|t| t.has_tag_name("th")) {
                             Some('\u{e008}')
@@ -328,6 +455,12 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
             })
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| format!("第 {} 节", chapters.len() + 1));
+        let (level, nav_title) = nav.get(&filename).cloned().unwrap_or_default();
+        let title = if title == format!("第 {} 节", chapters.len() + 1) && !nav_title.is_empty() {
+            nav_title
+        } else {
+            title
+        };
         let mut text = text;
         if text.is_empty() || text.trim() == title.trim() {
             if let Some(mark) = body
@@ -336,13 +469,16 @@ pub fn illustrated(bytes: &[u8], images: &mut Vec<Vec<u8>>) -> Result<Vec<(Strin
                 .split_whitespace()
                 .find_map(|v| backgrounds.get(v))
                 .cloned()
-                .and_then(&mut marker)
+                .and_then(|path| marker(path, None))
             {
                 text.push_str(&mark)
             }
         }
         if !text.trim().is_empty() {
-            chapters.push((title.trim().to_string(), text.trim().to_string()));
+            chapters.push((
+                format!("{}{}", "　".repeat(level), title.trim()),
+                text.trim().to_string(),
+            ));
         }
     }
     if chapters.is_empty() {
@@ -452,4 +588,30 @@ pub fn cover(bytes: &[u8]) -> Option<Vec<u8>> {
         .read_to_end(&mut data)
         .ok()?;
     (data.len() <= 12 * 1024 * 1024 && image(&data)).then_some(data)
+}
+
+#[test]
+fn rich_spine() {
+    use std::io::Write;
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name,xml) in [
+       ("META-INF/container.xml","<rootfile full-path='OPS/book.opf'/>"),
+       ("OPS/book.opf","<package><item id='a' href='a.xhtml'/><item properties='nav' href='nav.xhtml'/><itemref idref='a'/></package>"),
+       ("OPS/nav.xhtml","<nav><ol><li>卷一<ol><li><a href='a.xhtml#s'>开端</a></li></ol></li></ol></nav>"),
+       ("OPS/book.css","p.right{text-align: right} .bold {font-weight: bold}"),
+       ("OPS/a.xhtml","<html><head><link href='book.css'/></head><body><p class='right'>天<span class='bold'>地</span>玄<a class='noteref' href='note.xhtml#fn1'>[1]</a></p><table><tr><td colspan='2'>甲</td></tr></table><svg viewBox='0 0 8 8' onload='bad'><script>bad</script><circle r='3'/></svg></body></html>"),
+       ("OPS/note.xhtml","<body><aside id='fn1'>注解</aside></body>"),
+    ]{
+        z.start_file(name,zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(xml.as_bytes()).unwrap();
+    }
+    let mut images = Vec::new();
+    let pages = illustrated(&z.finish().unwrap().into_inner(), &mut images).unwrap();
+    assert_eq!(pages[0].0, "　开端");
+    assert!(pages[0]
+        .1
+        .contains("\u{e004}天\u{e010}地\u{e011}玄\u{e030}注解\u{e031}[1]\u{e032}"));
+    assert!(pages[0].1.contains("\u{e007}\u{e00a}甲"));
+    let svg = std::str::from_utf8(&images[0]).unwrap();
+    assert!(svg.contains("circle") && !svg.contains("bad"));
 }

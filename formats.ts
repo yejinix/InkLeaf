@@ -284,7 +284,7 @@ export async function prepare(
 ): Promise<ArrayBuffer> {
   const ext = file.name.split(".").pop()?.toLowerCase();
   if (ext === "epub" || ext === "txt") return file.arrayBuffer();
-  if (ext === "pdf") return (await import("./pdf")).packPDF(file, report);
+  if (ext === "pdf") throw Error("PDF 请使用分块导入");
   const data =
     ext === "rtf"
       ? strToU8(

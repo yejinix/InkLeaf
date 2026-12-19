@@ -1,6 +1,6 @@
 [package]
 name="inkleaf"
-version="0.1.0"
+version="0.1.1"
 edition="2021"
 
 [build-dependencies]
@@ -12,7 +12,7 @@ roxmltree="0.21"
 percent-encoding="2"
 tauri="2"
 serde={version="1",features=["derive"]}
-rusqlite={version="0.37",features=["bundled"]}
+rusqlite={version="0.37",features=["bundled","blob"]}
 encoding_rs="0.8"
 chardetng="0.1"
 regex="1"

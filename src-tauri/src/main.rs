@@ -23,7 +23,70 @@ fn initialize(path: &Path) -> Result<Connection> {
     library::initialize(&db)?;
     Ok(db)
 }
+mod archive;
 mod library;
+
+#[derive(Default)]
+struct BookBuffer(std::sync::Mutex<Vec<u8>>);
+
+// Keep just one native input buffer. The WebView only holds the current slice.
+#[tauri::command]
+async fn book_chunk(
+    buffer: tauri::State<'_, BookBuffer>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<()> {
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("缺少文件分块".into());
+    };
+    let mut bytes = buffer.0.lock().map_err(err)?;
+    let offset = request
+        .headers()
+        .get("x-offset")
+        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
+        .ok_or("缺少分块位置")?;
+    if offset == 0 {
+        let size = request
+            .headers()
+            .get("x-length")
+            .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
+            .ok_or("缺少文件大小")?;
+        *bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(err)?;
+    }
+    if bytes.len() != offset
+        || data.len() > 1024 * 1024
+        || data.len() > bytes.capacity() - bytes.len()
+    {
+        return Err("分块数据不连续".into());
+    }
+    bytes.extend_from_slice(data);
+    Ok(())
+}
+#[tauri::command]
+async fn finish_book(
+    db: Db<'_>,
+    buffer: tauri::State<'_, BookBuffer>,
+    name: String,
+    size: usize,
+) -> Result<()> {
+    let bytes = std::mem::take(&mut *buffer.0.lock().map_err(err)?);
+    if size == 0 {
+        return Ok(());
+    }
+    if bytes.len() != size
+        || !Path::new(&name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("epub") || e.eq_ignore_ascii_case("txt"))
+    {
+        return Err("书籍数据不完整".into());
+    }
+    let path = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || add(&mut open(&path)?, Path::new(&name), &bytes))
+        .await
+        .map_err(err)?
+}
+
+mod pdf;
 fn decode(bytes: &[u8]) -> Result<(String, String)> {
     let (enc, skip) = encoding_rs::Encoding::for_bom(bytes).unwrap_or_else(|| {
         if std::str::from_utf8(bytes).is_ok() {
@@ -88,38 +151,11 @@ fn add(db: &mut Connection, path: &Path, bytes: &[u8]) -> Result<()> {
         .to_ascii_uppercase();
     let is_epub = matches!(ext.as_str(), "EPUB" | "FB2" | "MOBI" | "AZW3");
     let mut images = vec![];
-    let mut pdf = None;
+
     let mut encoding = ext.clone();
     let mut text = String::new();
     let pages = if is_epub {
         epub::illustrated(bytes, &mut images)?
-    } else if ext == "PDF" {
-        use std::io::Read;
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(err)?;
-        let mut raw = vec![];
-        zip.by_name("document.pdf")
-            .map_err(err)?
-            .take(512 * 1024 * 1024 + 1)
-            .read_to_end(&mut raw)
-            .map_err(err)?;
-        if raw.len() > 512 * 1024 * 1024 {
-            return Err("PDF 超过 512 MB".into());
-        }
-        pdf = Some(raw);
-        let mut index = String::new();
-        zip.by_name("text")
-            .map_err(err)?
-            .take(128 * 1024 * 1024 + 1)
-            .read_to_string(&mut index)
-            .map_err(err)?;
-        if index.len() > 128 * 1024 * 1024 {
-            return Err("PDF 文本过大".into());
-        }
-        index
-            .split('\0')
-            .enumerate()
-            .map(|(i, t)| (format!("第 {} 页", i + 1), t.to_owned()))
-            .collect()
     } else {
         let decoded = decode(bytes)?;
         text = decoded.0;
@@ -197,21 +233,18 @@ fn add(db: &mut Connection, path: &Path, bytes: &[u8]) -> Result<()> {
         return Err("已在书架中".into());
     }
     let id = tx.last_insert_rowid();
-    if let Some(data) = pdf {
-        tx.execute("INSERT INTO documents VALUES(?,?)", params![id, data])
-            .map_err(err)?;
-    }
     store_images(&tx, id, &images)?;
     if let Some(data) = artwork {
         tx.execute("INSERT INTO covers VALUES(?,?)", params![id, data])
             .map_err(err)?;
     }
-    for (i, (name, body)) in chunks.into_iter().enumerate() {
-        tx.execute(
-            "INSERT INTO parts VALUES(?,?,?,?)",
-            params![id, i, name, body],
-        )
-        .map_err(err)?;
+    {
+        let mut insert = tx
+            .prepare("INSERT INTO parts VALUES(?,?,?,?)")
+            .map_err(err)?;
+        for (i, (name, body)) in chunks.into_iter().enumerate() {
+            insert.execute(params![id, i, name, body]).map_err(err)?;
+        }
     }
     tx.commit().map_err(err)
 }
@@ -247,7 +280,7 @@ async fn import_book(db: Db<'_>, request: tauri::ipc::Request<'_>) -> Result<()>
         .map_err(err)?;
     let path = Path::new(name.as_ref());
     if !path.extension().is_some_and(|e| {
-        ["txt", "epub", "mobi", "azw3", "fb2", "pdf", "rtf"]
+        ["txt", "epub", "mobi", "azw3", "fb2", "rtf"]
             .iter()
             .any(|ext| e.eq_ignore_ascii_case(ext))
     }) {
@@ -257,15 +290,6 @@ async fn import_book(db: Db<'_>, request: tauri::ipc::Request<'_>) -> Result<()>
         return Err("未收到文件内容，请重新选择".into());
     };
     add(&mut open(&db)?, path, bytes)
-}
-#[tauri::command]
-fn pdf_bytes(db: Db, id: i64) -> Result<tauri::ipc::Response> {
-    let bytes: Vec<u8> = open(&db)?
-        .query_row("SELECT bytes FROM documents WHERE book=?", [id], |r| {
-            r.get(0)
-        })
-        .map_err(err)?;
-    Ok(tauri::ipc::Response::new(bytes))
 }
 #[tauri::command]
 fn cover(db: Db, id: i64) -> Result<tauri::ipc::Response> {
@@ -340,7 +364,7 @@ fn toc(db: Db, id: i64) -> Result<Vec<String>> {
 fn part(db: Db, id: i64, n: usize) -> Result<String> {
     open(&db)?
         .query_row(
-            "SELECT body FROM parts WHERE book=? AND n=?",
+            "SELECT coalesce(body,'') FROM parts WHERE book=? AND n=?",
             params![id, n],
             |r| r.get(0),
         )
@@ -365,6 +389,8 @@ fn remove(db: Db, id: i64) -> Result<()> {
 }
 fn main() {
     tauri::Builder::default()
+        .manage(BookBuffer::default())
+        .manage(pdf::Stage::default())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             fs::create_dir_all(&dir)?;
@@ -383,7 +409,16 @@ fn main() {
             library::delete_mark,
             books,
             import_book,
-            pdf_bytes,
+            book_chunk,
+            finish_book,
+            archive::library_transfer,
+            pdf::pdf_begin,
+            pdf::pdf_chunk,
+            pdf::pdf_finish,
+            pdf::pdf_size,
+            pdf::pdf_range,
+            pdf::pdf_pending,
+            pdf::pdf_index,
             cover,
             set_cover,
             picture,

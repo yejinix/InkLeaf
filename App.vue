@@ -85,6 +85,12 @@ const formatTitle = (s: string) =>
       "$1　",
     );
 const photos = ref<Record<string, string>>({});
+const footnote = ref("");
+function openFootnote(event: MouseEvent) {
+  const note = (event.target as Element).closest<HTMLElement>(".footnoteLink")
+    ?.dataset.note;
+  if (note) footnote.value = note;
+}
 const viewer = ref(""),
   scale = ref(1),
   offset = ref({ x: 0, y: 0 });
@@ -116,38 +122,62 @@ async function illustrations(id: number, text: string) {
   const keys = new Set(
     text.split("\n").filter((s) => /^\ue000img:\d+$/.test(s)),
   );
-  for (const key of keys) {
-    try {
-      const data = await invoke<ArrayBuffer>("picture", {
-        id,
-        num: Number(key.slice(5)),
-      });
-      const first = new Uint8Array(data)[0];
-      urls[key] = URL.createObjectURL(
-        new Blob([data], {
-          type:
-            first === 137
-              ? "image/png"
-              : first === 255
-                ? "image/jpeg"
-                : "image/webp",
-        }),
-      );
-    } catch {
-      error.value = "部分插图未能加载";
+  const queue = keys.values();
+  async function load() {
+    for (const key of queue) {
+      try {
+        const data = await invoke<ArrayBuffer>("picture", {
+          id,
+          num: Number(key.slice(5)),
+        });
+        const first = new Uint8Array(data)[0];
+        urls[key] = URL.createObjectURL(
+          new Blob([data], {
+            type:
+              first === 137
+                ? "image/png"
+                : first === 255
+                  ? "image/jpeg"
+                  : first === 60
+                    ? "image/svg+xml"
+                    : "image/webp",
+          }),
+        );
+      } catch {
+        error.value = "部分插图未能加载";
+      }
     }
   }
+  await Promise.all(Array.from({ length: Math.min(3, keys.size) }, load));
   return urls;
 }
 
 const rich = (b?: Book) =>
   !!b && ["EPUB", "MOBI", "AZW3", "FB2"].includes(b.encoding);
 const fixed = computed(() => current.value?.encoding === "PDF");
+const pdfZoom = ref(1);
+const pdfCount = computed(() =>
+  fixed.value &&
+  prefs.dual &&
+  current.value &&
+  current.value.idx + 1 < current.value.count
+    ? 2
+    : 1,
+);
+function magnify(delta: number) {
+  pdfZoom.value = delta ? Math.min(3, Math.max(1, pdfZoom.value + delta)) : 1;
+  if (pdfHost.value) pdfEngine?.fit(pdfHost.value, pdfZoom.value);
+}
+function toggleSpread() {
+  if (busy.value) return;
+  prefs.dual = !prefs.dual;
+  if (fixed.value && current.value) read(current.value);
+}
 const pdfHost = ref<HTMLElement>();
 let pdfEngine: typeof import("./pdf") | undefined;
 const page = computed(() => {
   const book = current.value;
-  const title = titles.value[book?.idx ?? 0] ?? "";
+  const title = titles.value[book?.idx ?? 0]?.trimStart() ?? "";
   const lines = body.value.split(/\r?\n/);
   const epub = rich(book);
   if (!epub)
@@ -181,7 +211,13 @@ const page = computed(() => {
   return {
     title: formatTitle(title),
     volume,
-    paragraphs: lines.slice(start),
+    paragraphs: lines.slice(start).reduce<string[]>((out, line) => {
+      const isRow = (v: string) => /^[\ue007\ue008]/.test(v);
+      if (isRow(line) && isRow(out.at(-1) ?? ""))
+        out[out.length - 1] += "\n" + line;
+      else out.push(line);
+      return out;
+    }, []),
     plain: "",
   };
 });
@@ -322,7 +358,15 @@ async function searchBook() {
 }
 function rangeFor(start: number, finish: number) {
   const r = document.createRange();
-  for (const span of spans) {
+  let lo = 0,
+    hi = spans.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (spans[mid].start <= start) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let i = Math.max(0, lo - 1); i < spans.length; i++) {
+    const span = spans[i];
     const end = span.start + span.node.length;
     if (span.start <= start && start < end)
       r.setStart(span.node, start - span.start);
@@ -343,22 +387,42 @@ function paint() {
   const ink = new Highlight(),
     found = new Highlight();
   for (const m of notes.value) {
-    if (m.n !== current.value.idx || m.start === m.finish) continue;
-    const range = rangeFor(m.start, m.finish);
+    const base = pageOffsets.get(m.n);
+    if (base === undefined || m.start === m.finish) continue;
+    const range = rangeFor(base + m.start, base + m.finish);
     if (range) ink.add(range);
   }
   if (tools.value === "find" && searched.value) {
     const esc = searched.value.replace(/[.*+?^\x24{}()|[\]\\]/g, "\\$&");
     const pattern = new RegExp(esc, "giu");
-    for (const { node, start } of spans) {
-      for (const match of node.data.matchAll(pattern)) {
-        const r = new Range();
-        r.setStart(node, match.index);
-        r.setEnd(node, match.index + match[0].length);
-        found.add(r);
-        matches.value.push(start + match.index);
+    // Match across inline runs, never across paragraphs or PDF pages.
+    let group: Element | null = null,
+      text = "",
+      offset = 0;
+    function flush() {
+      for (const match of text.matchAll(pattern)) {
+        const start = offset + match.index;
+        const r = rangeFor(start, start + match[0].length);
+        if (r) {
+          found.add(r);
+          matches.value.push(start);
+        }
       }
     }
+    for (const span of spans) {
+      const parent =
+        span.node.parentElement?.closest(
+          "p,h1,.plain > div,.volume,.tableRow,.pdfSheet,figure",
+        ) ?? null;
+      if (parent !== group) {
+        flush();
+        text = "";
+        group = parent;
+        offset = span.start;
+      }
+      text += span.node.data;
+    }
+    flush();
   }
   registry.set("ink", ink);
   registry.set("found", found);
@@ -377,6 +441,11 @@ function goOffset(start: number) {
   if (!current.value) return;
   current.value.pos = Math.min(1, (start + 0.1) / Math.max(1, length));
   restore();
+  if (fixed.value && pdfZoom.value > 1)
+    rangeFor(start, start + 1)?.startContainer.parentElement?.scrollIntoView({
+      block: "center",
+      inline: "center",
+    });
   remember();
 }
 function navigateTo(n: number, offset?: number, match?: number) {
@@ -387,7 +456,7 @@ function navigateTo(n: number, offset?: number, match?: number) {
 }
 function nextMatch(d: number) {
   if (!current.value || !hits.value.length || busy.value) return;
-  const n = current.value.idx;
+  const n = current.value.idx + (d > 0 ? pdfCount.value - 1 : 0);
   const next = hitIndex.value + d;
   if (
     matches.value.length &&
@@ -397,8 +466,9 @@ function nextMatch(d: number) {
     return;
   }
   const order = d > 0 ? hits.value : [...hits.value].reverse();
+  const target = (order.find((h) => d * (h.n - n) > 0) ?? order[0]).n;
   navigateTo(
-    (order.find((h) => d * (h.n - n) > 0) ?? order[0]).n,
+    d < 0 && fixed.value && prefs.dual ? Math.max(0, target - 1) : target,
     undefined,
     d === 1 ? 0 : -1,
   );
@@ -419,13 +489,21 @@ function capture() {
     return;
   const range = sel.getRangeAt(0);
   const before = range.cloneRange();
-  before.selectNodeContents(el);
+  const sheet = (node: Node) =>
+    (node.nodeType === 1
+      ? (node as Element)
+      : node.parentElement
+    )?.closest<HTMLElement>(".pdfSheet");
+  const container = fixed.value ? sheet(range.startContainer) : el;
+  if (!container || (fixed.value && container !== sheet(range.endContainer)))
+    return;
+  before.selectNodeContents(container);
   before.setEnd(range.startContainer, range.startOffset);
   const quote = range.toString();
   if (!quote.trim()) return;
   selection.value = {
     id: 0,
-    n: b.idx,
+    n: Number(container.dataset.page ?? b.idx),
     start: before.toString().length,
     finish: before.toString().length + quote.length,
     quote,
@@ -594,6 +672,46 @@ async function refresh() {
     if (b.has_cover && !covers.value[b.id])
       loadCover(b.id).catch(() => clearCover(b.id));
 }
+const manageLibrary = ref(false);
+function transfer(action: "legacy" | "backup" | "restore") {
+  run(async () => {
+    const result = await invoke<string>("library_transfer", { action });
+    if (!result) return;
+    if (action !== "backup") {
+      chapters.clear();
+      await refresh();
+      showShelf(-1);
+      void resumeIndexes();
+    }
+    manageLibrary.value = false;
+    error.value = result;
+  });
+}
+const indexing = ref<Record<number, string>>({});
+async function resumeIndexes() {
+  try {
+    const queue = await invoke<[number, number][]>("pdf_pending");
+    for (const [id, start] of queue) {
+      if (indexing.value[id]) continue;
+      indexing.value[id] = "准备中";
+      try {
+        const engine = await import("./pdf");
+        await engine.indexPDF(
+          id,
+          start,
+          (status) => (indexing.value[id] = status),
+        );
+      } catch (e) {
+        if (list.value.some((b) => b.id === id))
+          error.value = "PDF 索引暂停，下次启动将重试 · " + String(e);
+      } finally {
+        delete indexing.value[id];
+      }
+    }
+  } catch (e) {
+    error.value = String(e);
+  }
+}
 const chooser = ref<HTMLInputElement>();
 const importing = ref("");
 function add() {
@@ -603,6 +721,27 @@ function selected() {
   const files = Array.from(chooser.value?.files ?? []);
   if (chooser.value) chooser.value.value = "";
   importFiles(files);
+}
+async function transferBook(file: File) {
+  const chunk = 1024 * 1024;
+  try {
+    for (let i = 0; i < file.size; i += chunk) {
+      importing.value =
+        "正在读取 " +
+        file.name +
+        " · " +
+        Math.floor((i * 100) / file.size) +
+        "%";
+      await invoke("book_chunk", await file.slice(i, i + chunk).arrayBuffer(), {
+        headers: { "x-offset": String(i), "x-length": String(file.size) },
+      });
+    }
+    importing.value = "正在解析 " + file.name;
+    await invoke("finish_book", { name: file.name, size: file.size });
+  } catch (e) {
+    await invoke("finish_book", { name: "", size: 0 });
+    throw e;
+  }
 }
 function importFiles(files: File[]) {
   if (!files.length) return;
@@ -616,13 +755,22 @@ function importFiles(files: File[]) {
           if (!/\.(txt|epub|mobi|azw3|pdf|fb2|rtf)$/i.test(file.name))
             throw "支持 TXT、EPUB、MOBI、AZW3、PDF、FB2 和 RTF";
           if (!file.size) throw "文件为空";
-          await invoke(
-            "import_book",
-            await prepare(file, (msg) => (importing.value = msg)),
-            {
-              headers: { "x-book-name": encodeURIComponent(file.name) },
-            },
-          );
+          if (/\.pdf$/i.test(file.name)) {
+            const engine = await import("./pdf");
+            await engine.importPDF(file, (msg) => (importing.value = msg));
+          } else if (
+            file.size >= 8 * 1024 * 1024 &&
+            /\.(epub|txt)$/i.test(file.name)
+          ) {
+            await transferBook(file);
+          } else
+            await invoke(
+              "import_book",
+              await prepare(file, (msg) => (importing.value = msg)),
+              {
+                headers: { "x-book-name": encodeURIComponent(file.name) },
+              },
+            );
           imported++;
         } catch (e) {
           failures.push(file.name + " · " + String(e));
@@ -633,6 +781,7 @@ function importFiles(files: File[]) {
       recent.value = false;
       shelf.value = -1;
       error.value = failures.join("，");
+      if (files.some((f) => /\.pdf$/i.test(f.name))) void resumeIndexes();
     } finally {
       importing.value = "";
     }
@@ -662,12 +811,21 @@ const leaf = ref(0),
 let step = 0,
   length = 0;
 let spans: { node: Text; start: number }[] = [];
+const pageOffsets = new Map<number, number>();
 function indexText(el: HTMLElement) {
+  pageOffsets.clear();
+  pageOffsets.set(current.value!.idx, 0);
   const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
   spans = [];
   length = 0;
   while (walker.nextNode()) {
     const node = walker.currentNode as Text;
+    if (fixed.value) {
+      const n = Number(
+        node.parentElement?.closest<HTMLElement>(".pdfSheet")?.dataset.page,
+      );
+      if (!pageOffsets.has(n)) pageOffsets.set(n, length);
+    }
     if (node.length) spans.push({ node, start: length });
     length += node.length;
   }
@@ -763,7 +921,7 @@ function restore() {
     leaf.value = 0;
     el.scrollLeft = 0;
     el.style.setProperty("--extent", "0px");
-    if (pdfHost.value) pdfEngine?.fit(pdfHost.value);
+    if (pdfHost.value) pdfEngine?.fit(pdfHost.value, pdfZoom.value);
     return;
   }
   const paperBody = el.querySelector("article")!;
@@ -838,7 +996,10 @@ function flip(d: number) {
   if (busy.value) return;
   const target = leaf.value + d;
   if (target < 0 || target >= total.value) {
-    read(b, b.idx + d, d < 0 ? 1 : 0);
+    if (fixed.value) {
+      const next = b.idx + d * (prefs.dual ? 2 : 1);
+      if (next < b.count && (b.idx > 0 || d > 0)) read(b, Math.max(0, next), 0);
+    } else read(b, b.idx + d, d < 0 ? 1 : 0);
     return;
   }
   b.pos = anchor(target);
@@ -848,7 +1009,12 @@ function flip(d: number) {
 }
 let lastWheel = 0;
 function wheel(e: WheelEvent) {
-  if (e.ctrlKey || draft.value) return;
+  if (fixed.value && e.ctrlKey) {
+    e.preventDefault();
+    magnify(e.deltaY < 0 ? 0.25 : -0.25);
+    return;
+  }
+  if (e.ctrlKey || draft.value || (fixed.value && pdfZoom.value > 1)) return;
   e.preventDefault();
   const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
   if (Math.abs(delta) < 3) return;
@@ -903,7 +1069,7 @@ function read(
     const names = current.value
       ? titles.value
       : await invoke<string[]>("toc", { id });
-    const text = await chapter(id, n);
+    const text = b.encoding === "PDF" ? "" : await chapter(id, n);
 
     const urls = rich(b) ? await illustrations(id, text) : {};
     releasePhotos();
@@ -924,7 +1090,13 @@ function read(
     );
     if (fixed.value && pdfHost.value) {
       pdfEngine ??= await import("./pdf");
-      await pdfEngine.draw(pdfHost.value, b.id, n);
+      await pdfEngine.draw(
+        pdfHost.value,
+        b.id,
+        n,
+        pdfCount.value,
+        pdfZoom.value,
+      );
     }
     indexText(paper.value!);
     restore();
@@ -932,7 +1104,7 @@ function read(
     if (offset !== undefined) goOffset(offset);
     if (match !== undefined) selectHit(match);
     ready = true;
-    preload(b);
+    if (!fixed.value) preload(b);
     remember();
   }).finally(() => {
     switching = false;
@@ -953,6 +1125,7 @@ function home() {
     anchors.clear();
     releasePhotos();
     pdfEngine?.release();
+    pdfZoom.value = 1;
     previous.value = undefined;
     requestId++;
     pendingSearch.value = false;
@@ -969,6 +1142,13 @@ function home() {
   });
 }
 function key(e: KeyboardEvent) {
+  if (footnote.value || manageLibrary.value) {
+    if (e.key === "Escape") {
+      footnote.value = "";
+      manageLibrary.value = false;
+    }
+    return;
+  }
   if (viewer.value) {
     if (e.key === "Escape") viewer.value = "";
     return;
@@ -1037,7 +1217,7 @@ function key(e: KeyboardEvent) {
   }
 }
 onMounted(() => {
-  run(refresh);
+  run(refresh).then(resumeIndexes);
   window.addEventListener("keydown", key);
 
   window.addEventListener("blur", remember);
@@ -1085,6 +1265,9 @@ onMounted(() => {
       >
         <FolderOpen /><span>{{ f.name }}</span
         ><em>{{ f.books.length }}</em>
+      </button>
+      <button @click="manageLibrary = true" :disabled="busy">
+        <Settings2 />书架管理
       </button>
       <small>INKLEAF　/　0.1.1</small>
     </aside>
@@ -1259,6 +1442,25 @@ onMounted(() => {
         </footer>
       </form>
     </div>
+    <div v-if="manageLibrary" class="shade" @click.self="manageLibrary = false">
+      <div class="dialog archive" role="dialog" aria-label="书架管理">
+        <h3>书架管理</h3>
+        <p>备份包含书籍、图片、分类、阅读进度和标注。请妥善保管备份文件。</p>
+        <button class="primary" :disabled="busy" @click="transfer('backup')">
+          备份书架到文件
+        </button>
+        <p>
+          合并只添加缺少的书籍。重复书籍保留当前版本和阅读记录，来源文件保持不变。
+        </p>
+        <button :disabled="busy" @click="transfer('legacy')">
+          从旧版墨页迁移
+        </button>
+        <button :disabled="busy" @click="transfer('restore')">
+          从备份合并恢复
+        </button>
+        <footer><button @click="manageLibrary = false">关闭</button></footer>
+      </div>
+    </div>
     <div v-if="pending" class="shade">
       <div class="dialog">
         <h3>移出《{{ pending.title }}》？</h3>
@@ -1311,13 +1513,24 @@ onMounted(() => {
           <NotebookPen />
         </button>
         <button
-          v-if="!fixed"
+          :disabled="busy"
           title="双页阅读"
           :aria-pressed="prefs.dual"
-          @click="prefs.dual = !prefs.dual"
+          @click="toggleSpread"
         >
           <Columns2 />
         </button>
+        <div v-if="fixed" class="pdfZoom">
+          <button title="缩小" @click="magnify(-0.25)" :disabled="pdfZoom <= 1">
+            −
+          </button>
+          <button title="适合窗口" @click="magnify(0)">
+            {{ Math.round(pdfZoom * 100) }}%
+          </button>
+          <button title="放大" @click="magnify(0.25)" :disabled="pdfZoom >= 3">
+            ＋
+          </button>
+        </div>
         <button
           v-if="!fixed"
           title="排版"
@@ -1352,6 +1565,9 @@ onMounted(() => {
           }}</strong><button @click="closeTools" title="关闭侧栏"><X /></button>
         </div>
         <template v-if="tools === 'find'">
+          <small v-if="indexing[current.id]"
+            >PDF 索引 {{ indexing[current.id] }}，目前仅搜索已处理页</small
+          >
           <form @submit.prevent="searchBook">
             <input
               placeholder="搜索本书正文"
@@ -1486,9 +1702,15 @@ onMounted(() => {
               : (prefs.dual ? prefs.width * 2 + 40 : prefs.width) + 'px',
           }"
         >
-          <div v-if="fixed" ref="pdfHost" class="pdfHost"></div>
+          <div
+            v-if="fixed"
+            ref="pdfHost"
+            class="pdfHost"
+            :class="{ magnified: pdfZoom > 1 }"
+          ></div>
           <article
             v-else
+            @click="openFootnote"
             :style="{
               fontSize: prefs.size + 'px',
               fontFamily: fonts[prefs.font].family,
@@ -1535,13 +1757,18 @@ onMounted(() => {
         <ChevronLeft />上一页
       </button>
       <small class="folio"
-        ><span>第 {{ current.idx + 1 }} / {{ current.count }} 节</span>
+        ><span v-if="fixed"
+          >第 {{ current.idx + 1
+          }}{{ pdfCount === 2 ? "–" + (current.idx + 2) : "" }} /
+          {{ current.count }} 页</span
+        >
+        <span v-else>第 {{ current.idx + 1 }} / {{ current.count }} 节</span>
         <span class="track" aria-hidden="true"
           ><i
             :style="{
               width:
                 (fixed
-                  ? (current.idx + 1) / current.count
+                  ? (current.idx + pdfCount) / current.count
                   : (leaf + 1) / total) *
                   100 +
                 '%',
@@ -1555,8 +1782,9 @@ onMounted(() => {
         }}</span></small
       >
       <button
-        v-if="current.idx + 1 === current.count && leaf + 1 === total"
+        v-if="current.idx + pdfCount === current.count && leaf + 1 === total"
         @click="
+          if (fixed) current.idx = current.count - 1;
           current.pos = 1;
           home();
         "
@@ -1657,6 +1885,15 @@ onMounted(() => {
       <small>← → 翻页　·　双击正文或 F11 切换沉浸阅读</small>
     </div>
   </main>
+  <div class="shade" v-if="footnote" @click.self="footnote = ''">
+    <div class="dialog footnote" role="dialog" aria-label="脚注">
+      <h3>脚注</h3>
+      <p>{{ footnote }}</p>
+      <footer>
+        <button class="primary" @click="footnote = ''">返回正文</button>
+      </footer>
+    </div>
+  </div>
   <div
     v-if="viewer"
     class="viewer"
