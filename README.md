@@ -4,7 +4,7 @@
 
 墨页是一款 Windows 本地阅读器。正文不必往下滚，点左右页边就能翻页；换到双页，大屏上像摊开一本书。合上窗口，下次从上次读到的地方接着读。不用注册，也不用把书传到云端。
 
-**[下载 Windows x64 版（ZIP）](https://github.com/yejinix/InkLeaf/releases/download/v0.1.0/InkLeaf-0.1.0-windows-x64.zip)** · [版本记录与校验值](https://github.com/yejinix/InkLeaf/releases)
+**[下载 Windows x64 版（ZIP）](https://github.com/yejinix/InkLeaf/releases/download/v0.1.1/InkLeaf-0.1.1-windows-x64.zip)** · [版本记录与校验值](https://github.com/yejinix/InkLeaf/releases)
 
 解压整个 ZIP，双击 `InkLeaf.exe`。不用安装 Rust；请让 `WebView2Loader.dll` 留在 EXE 旁边。如果系统没有 WebView2，先从 [Microsoft 下载 Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)。
 
@@ -20,9 +20,9 @@
 
 **支持 TXT、EPUB、MOBI、AZW3、PDF、FB2 和 RTF。** 请使用不受 DRM 保护的文件。EPUB 能显示插图、引用、列表和表格，但不是原出版版式的逐页复刻；PDF 保留原页，扫描件不做文字识别。
 
-## 0.1.1 本地预览
+## v0.1.1 新功能与升级说明
 
-上面的下载链接仍指向 0.1.0。下面的功能在本分支的源码构建中可用。
+从 v0.1.0 升级时，将新版完整解压到新目录，启动后会自动沿用现有书架。
 
 - 打开「书架管理」，选择「备份书架到文件」，保存到新的 `.db` 文件。文件包含本地正文、PDF、封面、插图、分类、进度和标注，请妥善保管。字体、主题等窗口偏好另行保存。
 - 「从旧版墨页迁移」只读打开 `%APPDATA%\com.inkleaf.reader\library.db`。「从备份合并恢复」可选择自己的备份。两种方式都按书籍的内部文件标识补入缺少的书，遇到重复项保留当前进度和标注。恢复不会回滚已有书籍，也不会合并同一本书的两套笔记。
